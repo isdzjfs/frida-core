@@ -1492,21 +1492,44 @@ namespace Frida {
 			spawn_requests.clear ();
 
 			foreach (var e in zymbiote_patches.entries) {
-				uint pid = e.key;
-				var patches = e.value;
+				yield revert_zymbiote_patches (e.key, e.value, cancellable);
+			}
+
+			// USAPs refilled after preload inherit the parent's patches without a hello.
+			// Restore parents first so any subsequent refill inherits clean code.
+			foreach (HostProcessInfo info in System.enumerate_processes (new ProcessQueryOptions ())) {
+				if (!info.name.has_prefix ("usap") && info.name != CHROME_ZYGOTE_PACKAGE_NAME)
+					continue;
 				try {
-					Posix.kill ((Posix.pid_t) pid, Posix.Signal.STOP);
-					yield wait_until_stopped (pid, cancellable);
-					try {
-						var fd = open_process_memory (pid);
-						patches.revert (fd);
-					} finally {
-						Posix.kill ((Posix.pid_t) pid, Posix.Signal.CONT);
-					}
-				} catch (Error e) {
+					string status;
+					FileUtils.get_contents ("/proc/%u/status".printf (info.pid), out status);
+					MatchInfo match;
+					if (!/^PPid:\s*(\d+)/m.match (status, 0, out match))
+						continue;
+					var patches = zymbiote_patches[uint.parse (match.fetch (1))];
+					if (patches != null)
+						yield revert_zymbiote_patches (info.pid, patches, cancellable);
+				} catch (FileError e) {
 				}
 			}
 			zymbiote_patches.clear ();
+		}
+
+		private async void revert_zymbiote_patches (uint pid, ZymbiotePatches patches, Cancellable? cancellable) throws IOError {
+			try {
+				var fd = open_process_memory (pid);
+				if (!patches.is_owned (fd))
+					return;
+				Posix.kill ((Posix.pid_t) pid, Posix.Signal.STOP);
+				try {
+					yield wait_until_stopped (pid, cancellable);
+					if (patches.is_owned (fd))
+						patches.revert (fd, ProcMapsSnapshot.from_pid (pid));
+				} finally {
+					Posix.kill ((Posix.pid_t) pid, Posix.Signal.CONT);
+				}
+			} catch (Error e) {
+			}
 		}
 
 		public async void enable_spawn_gating (Cancellable? cancellable) throws Error, IOError {
@@ -1719,7 +1742,11 @@ namespace Frida {
 			Posix.kill ((Posix.pid_t) pid, Posix.Signal.STOP);
 			yield wait_until_stopped (pid, cancellable);
 			try {
-				var patches = new ZymbiotePatches ();
+				var patches = new ZymbiotePatches () {
+					payload_base = prep.payload_base,
+					context_offset = prep.context_offset,
+					server_name = server_name,
+				};
 
 				unowned uint8[] payload = prep.payload.get_data ();
 				if (prep.already_patched) {
@@ -1746,9 +1773,10 @@ namespace Frida {
 				if (prep.setcontext_slot != 0) {
 					if (prep.already_patched) {
 						patches.apply (prep.replaced_setcontext_ptr, prep.process_memory, prep.setcontext_slot,
-							new Bytes (prep.original_setcontext_ptr));
+							new Bytes (prep.original_setcontext_ptr), new Bytes (prep.default_setcontext_ptr));
 					} else {
-						patches.apply (prep.replaced_setcontext_ptr, prep.process_memory, prep.setcontext_slot);
+						patches.apply (prep.replaced_setcontext_ptr, prep.process_memory, prep.setcontext_slot,
+							null, new Bytes (prep.default_setcontext_ptr));
 					}
 				}
 
@@ -1768,12 +1796,14 @@ namespace Frida {
 
 			public uint64 setcontext_slot;
 			public uint8[] original_setcontext_ptr;
+			public uint8[] default_setcontext_ptr;
 			public uint8[] replaced_setcontext_ptr;
 
 			public Bytes payload;
 			public uint64 payload_base;
 			public string payload_path;
 			public uint64 payload_file_offset;
+			public size_t context_offset;
 		}
 
 		private async ZymbiotePrepResult prepare_zymbiote_injection (uint pid, Cancellable? cancellable) throws Error, IOError {
@@ -1947,19 +1977,21 @@ namespace Frida {
 
 			uint64 replacement_setargv0;
 			uint64 replacement_setcontext;
+			size_t context_offset;
 			Bytes payload = make_zymbiote_payload (server_name, payload_base, payload_original_protection, libc, libc_mapping,
-				original_setargv0, original_setcontext, out replacement_setargv0, out replacement_setcontext);
+				original_setargv0, original_setcontext, out replacement_setargv0, out replacement_setcontext, out context_offset);
 
 			var fd = open_process_memory (pid);
 
 			var original_setargv0_ptr = new uint8[pointer_size];
 			var original_setcontext_ptr = new uint8[pointer_size];
+			var default_setcontext_ptr = new uint8[pointer_size];
 			var replaced_setargv0_ptr = new uint8[pointer_size];
 			var replaced_setcontext_ptr = new uint8[pointer_size];
 
 			(new Buffer (new Bytes.static (original_setargv0_ptr), ByteOrder.HOST, pointer_size))
 				.write_pointer (0, original_setargv0);
-			(new Buffer (new Bytes.static (original_setcontext_ptr), ByteOrder.HOST, pointer_size))
+			(new Buffer (new Bytes.static (default_setcontext_ptr), ByteOrder.HOST, pointer_size))
 				.write_pointer (0, original_setcontext);
 			(new Buffer (new Bytes.static (replaced_setargv0_ptr), ByteOrder.HOST, pointer_size))
 				.write_pointer (0, replacement_setargv0);
@@ -1993,6 +2025,45 @@ namespace Frida {
 			if (setargv0_slot == 0)
 				throw new Error.NOT_SUPPORTED ("Unable to locate android.os.Process.setArgV0() slot; please file a bug");
 
+			if (setcontext_slot != 0) {
+				if (already_patched) {
+					var context_data = new uint8[64 + (6 * pointer_size)];
+					fd.pread_all (context_data, payload_base + context_offset);
+					unowned string prefix = "/frida-zymbiote-";
+					bool valid_server = Posix.strncmp ((string) context_data, prefix, prefix.length) == 0;
+					var context = new Buffer (new Bytes.take ((owned) context_data), ByteOrder.HOST, pointer_size);
+					if (!valid_server ||
+							context.read_pointer (64) != payload_base ||
+							context.read_pointer (64 + pointer_size) != payload.get_size () ||
+							context.read_pointer (64 + (5 * pointer_size)) != original_setargv0) {
+						throw new Error.NOT_SUPPORTED ("Incompatible existing Zymbiote context");
+					}
+					original_setcontext = context.read_pointer (64 + (4 * pointer_size));
+				} else {
+					var slot_data = new uint8[pointer_size];
+					fd.pread_all (slot_data, setcontext_slot);
+					original_setcontext = (new Buffer (new Bytes.take ((owned) slot_data), ByteOrder.HOST, pointer_size))
+						.read_pointer (0);
+				}
+
+				bool executable = false;
+				foreach (var m in maps) {
+					if (m.executable && original_setcontext >= m.start && original_setcontext < m.end) {
+						executable = true;
+						break;
+					}
+				}
+				if (!executable)
+					throw new Error.NOT_SUPPORTED ("Original selinux_android_setcontext() is not executable");
+
+				// Preserve an existing interposer (e.g. Zygisk), including across server reclaims.
+				payload = make_zymbiote_payload (server_name, payload_base, payload_original_protection, libc, libc_mapping,
+					original_setargv0, original_setcontext, out replacement_setargv0, out replacement_setcontext,
+					out context_offset);
+			}
+			(new Buffer (new Bytes.static (original_setcontext_ptr), ByteOrder.HOST, pointer_size))
+				.write_pointer (0, original_setcontext);
+
 			return new ZymbiotePrepResult () {
 				process_memory = fd,
 				already_patched = already_patched,
@@ -2003,12 +2074,14 @@ namespace Frida {
 
 				setcontext_slot = setcontext_slot,
 				original_setcontext_ptr = original_setcontext_ptr,
+				default_setcontext_ptr = default_setcontext_ptr,
 				replaced_setcontext_ptr = replaced_setcontext_ptr,
 
 				payload = payload,
 				payload_base = payload_base,
 				payload_path = payload_path,
 				payload_file_offset = payload_file_offset,
+				context_offset = context_offset,
 			};
 		}
 
@@ -2024,7 +2097,8 @@ namespace Frida {
 
 		private static Bytes make_zymbiote_payload (string server_name, uint64 payload_base, int payload_original_protection,
 				Gum.ElfModule libc, ProcMapsSnapshot.Mapping libc_mapping, uint64 original_setargv0,
-				uint64 original_setcontext, out uint64 replacement_setargv0, out uint64 replacement_setcontext) {
+				uint64 original_setcontext, out uint64 replacement_setargv0, out uint64 replacement_setcontext,
+				out size_t context_offset) {
 			var pointer_size = libc.pointer_size;
 
 			var blob = (pointer_size == 8)
@@ -2072,6 +2146,7 @@ namespace Frida {
 			void * p = memmem (payload_template, "/frida-zymbiote-00000000000000000000000000000000".data);
 			assert (p != null);
 			size_t data_offset = (uint8 *) p - (uint8 *) payload_template;
+			context_offset = data_offset;
 
 			var payload = new Buffer (new Bytes (payload_template), ByteOrder.HOST, pointer_size);
 
@@ -2210,18 +2285,23 @@ namespace Frida {
 
 		private class ZymbiotePatches {
 			public Gee.Queue<Entry> entries = new Gee.ArrayQueue<Entry> ();
+			public uint64 payload_base;
+			public size_t context_offset;
+			public string server_name;
 
 			public class Entry {
 				public uint64 address;
 				public Bytes original;
+				public Bytes? fallback_original;
 			}
 
-			public void apply (uint8[] patch, FileDescriptor fd, uint64 address, Bytes? original = null) throws Error {
+			public void apply (uint8[] patch, FileDescriptor fd, uint64 address, Bytes? original = null,
+					Bytes? fallback_original = null) throws Error {
 				Bytes? orig = original;
 
 				if (orig == null) {
 					var buf = new uint8[patch.length];
-					fd.pread (buf, address);
+					fd.pread_all (buf, address);
 					orig = new Bytes.take ((owned) buf);
 				}
 
@@ -2230,12 +2310,36 @@ namespace Frida {
 				entries.offer (new Entry () {
 					address = address,
 					original = orig,
+					fallback_original = fallback_original,
 				});
 			}
 
-			public void revert (FileDescriptor fd) throws Error {
-				foreach (var e in entries)
-					fd.pwrite (e.original.get_data (), e.address);
+			public bool is_owned (FileDescriptor fd) throws Error {
+				var name = new uint8[server_name.length + 1];
+				fd.pread_all (name, payload_base + context_offset);
+				return name[server_name.length] == 0 &&
+					Posix.strncmp ((string) name, server_name, server_name.length) == 0;
+			}
+
+			public void revert (FileDescriptor fd, ProcMapsSnapshot maps) throws Error {
+				foreach (var e in entries) {
+					Bytes original = e.original;
+					if (e.fallback_original != null) {
+						// An interposer may unload itself while specializing the child.
+						uint size = (uint) original.get_size ();
+						uint64 address = (new Buffer (original, ByteOrder.HOST, size)).read_pointer (0);
+						bool executable = false;
+						foreach (var m in maps) {
+							if (m.executable && address >= m.start && address < m.end) {
+								executable = true;
+								break;
+							}
+						}
+						if (!executable)
+							original = e.fallback_original;
+					}
+					fd.pwrite (original.get_data (), e.address);
+				}
 			}
 		}
 
@@ -2309,7 +2413,7 @@ namespace Frida {
 				yield wait_until_stopped (hello.pid, cancellable);
 
 				if (patches_to_revert != null)
-					patches_to_revert.revert (open_process_memory (hello.pid));
+					patches_to_revert.revert (open_process_memory (hello.pid), ProcMapsSnapshot.from_pid (hello.pid));
 
 				Posix.kill ((Posix.pid_t) hello.pid, Posix.Signal.CONT);
 			}
