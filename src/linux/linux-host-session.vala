@@ -1827,7 +1827,7 @@ namespace Frida {
 					if (m.writable)
 						payload_original_protection |= Posix.PROT_WRITE;
 					payload_path = path;
-					payload_file_offset = m.file_offset;
+					payload_file_offset = m.file_offset + (payload_base - m.start);
 				} else if (path.has_suffix ("/libc.so")) {
 					if (libc_path == null)
 						libc_path = path;
